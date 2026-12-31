@@ -4,7 +4,7 @@
  * 支持 dialer-proxy、reality-opts 等特殊参数
  */
 
-import { urlsToClashProxies } from '../../utils/url-to-clash.js';
+import { normalizeWireGuardLocalAddresses, urlsToClashProxies } from '../../utils/url-to-clash.js';
 import { getUniqueName } from './name-utils.js';
 import { isMetaCore } from './user-agent-utils.js';
 import { DNS_PROXY_GROUP, resolveSafeDnsConfig } from './safe-dns.js';
@@ -72,15 +72,32 @@ function deduplicateNames(proxies) {
 }
 
 /**
- * 移除仅供内部分组使用、不能输出到 Clash/Mihomo 配置的字段。
+ * 移除仅供内部分组使用、不能输出到 Clash/Mihomo 配置的字段，
+ * 并把 WireGuard 本地地址收敛为内核要求的字符串形状。
  * @param {Object[]} proxies
  * @returns {Object[]}
  */
 function stripInternalProxyFields(proxies) {
     return proxies.map((proxy) => {
         const { metadata, ...publicProxy } = proxy;
-        return publicProxy;
+        return normalizeWireGuardLocalAddresses(publicProxy);
     });
+}
+
+function containsDnsProxyReference(value, proxyGroup) {
+    if (typeof value === 'string') {
+        const fragmentIndex = value.lastIndexOf('#');
+        if (fragmentIndex === -1) return false;
+        const referencedGroup = value.slice(fragmentIndex + 1).split('&', 1)[0];
+        return referencedGroup === proxyGroup;
+    }
+    if (Array.isArray(value)) {
+        return value.some((item) => containsDnsProxyReference(item, proxyGroup));
+    }
+    if (value && typeof value === 'object') {
+        return Object.values(value).some((item) => containsDnsProxyReference(item, proxyGroup));
+    }
+    return false;
 }
 
 /**
@@ -207,19 +224,20 @@ export function generateBuiltinClashConfig(nodeList, options = {}) {
             proxyGroups = relayConfig.proxyGroups;
         }
 
-        if (options.customDnsOverride && String(options.customDnsOverride).trim()) {
-            const hasDnsExit = String(options.customDnsOverride).includes(DNS_PROXY_GROUP);
-            if (!hasDnsExit) {
-                proxyGroups = proxyGroups.filter((g) => g.name !== DNS_PROXY_GROUP);
-            }
-        }
-
         // 基础配置：安全默认值，不再依赖 KV 覆盖才能避免 DNS 递归。
         const dnsConfig = resolveSafeDnsConfig(options.customDnsOverride || '', {
             mode: options.dnsMode,
             proxyGroup: DNS_PROXY_GROUP,
             subscriptionDnsPolicies: options.subscriptionDnsPolicies || [],
         });
+
+        if (
+            options.customDnsOverride &&
+            String(options.customDnsOverride).trim() &&
+            !containsDnsProxyReference(dnsConfig, DNS_PROXY_GROUP)
+        ) {
+            proxyGroups = proxyGroups.filter((g) => g.name !== DNS_PROXY_GROUP);
+        }
 
         const config = {
             'mixed-port': 7890,

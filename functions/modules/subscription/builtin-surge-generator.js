@@ -69,7 +69,7 @@ function surgeQuote(value) {
  *   - proxyLine: Surge [Proxy] 行
  *   - wireguardSection: WireGuard 独立 section（仅 WireGuard 协议有）
  */
-function clashProxyToSurgeResult(proxy) {
+export function clashProxyToSurgeResult(proxy) {
     if (!proxy || !proxy.server || !proxy.port) return null;
 
     const name = sanitizeNodeName(proxy.name);
@@ -92,7 +92,7 @@ function clashProxyToSurgeResult(proxy) {
         const plugin = proxy.plugin || '';
         const opts = proxy['plugin-opts'] || proxy.pluginOpts || {};
 
-        if (plugin === 'obfs-local' || opts.mode === 'http' || opts.mode === 'tls' || proxy.obfs) {
+        if (plugin === 'obfs-local' || plugin === 'obfs' || opts.mode === 'http' || opts.mode === 'tls' || proxy.obfs) {
             const obfsMode = opts.mode || proxy.obfs;
             if (obfsMode) parts.push(`obfs=${obfsMode}`);
             const obfsHost = opts.host || proxy['obfs-host'];
@@ -545,6 +545,9 @@ dns-server = 119.29.29.29, 223.5.5.5, system`);
 
     // 生成策略组
     let abstractGroups = policyFactory(proxiesForGrouping, options);
+    // 与其他内置生成器一致：剔除对不存在的分组 / 节点的引用，
+    // 否则 Surge 会因为未定义的策略组拒绝导入整份配置。
+    abstractGroups = pruneProxyGroups(abstractGroups, proxiesForGrouping);
     if (levelKey === 'RELAY') {
         abstractGroups = abstractGroups.map((group) =>
             group.name === '🔗 链式代理'
@@ -580,7 +583,10 @@ dns-server = 119.29.29.29, 223.5.5.5, system`);
     sections.push(`[Proxy Group]\n${proxyGroupLines.join('\n')}`);
 
     // Surge [Rule]
-    const builtinRuleLines = getBuiltinRules(levelKey, 'surge', options);
+    // Surge 不支持 MATCH；末尾已有 FINAL 兜底规则。
+    const builtinRuleLines = getBuiltinRules(levelKey, 'surge', options).filter(
+        (line) => !line.startsWith('MATCH,')
+    );
     const ruleLines = [
         '# 基础分流',
         'DOMAIN-SUFFIX,localhost,DIRECT',

@@ -1,5 +1,44 @@
 import { urlsToClashProxies } from '../../../utils/url-to-clash.js';
 import { normalizeUnifiedTemplateModel } from '../template-model.js';
+import { getLoonVlessEncryptionParams } from '../vless-encryption.js';
+
+function quoteLoonValue(value) {
+    if (value === undefined || value === null) return '';
+    const str = String(value);
+    if (/[,\s"=]/.test(str)) {
+        return `"${str.replace(/"/g, '\\"')}"`;
+    }
+    return str;
+}
+
+function appendXhttpParams(extras, proxy) {
+    const xhttpOpts = proxy['xhttp-opts'] || proxy.xhttpOpts;
+    if (!xhttpOpts) return;
+    if (xhttpOpts.path) extras.push(`path=${quoteLoonValue(xhttpOpts.path)}`);
+    const host = xhttpOpts.host || xhttpOpts.headers?.Host;
+    if (host) extras.push(`host=${quoteLoonValue(host)}`);
+    if (xhttpOpts.mode) extras.push(`xhttp-mode=${quoteLoonValue(xhttpOpts.mode)}`);
+    if (xhttpOpts['x-padding-bytes']) {
+        extras.push(`xhttp-padding-bytes=${quoteLoonValue(xhttpOpts['x-padding-bytes'])}`);
+    }
+    if (xhttpOpts['x-padding-obfs-mode'] !== undefined) {
+        extras.push(`xhttp-padding-obfs-mode=${Boolean(xhttpOpts['x-padding-obfs-mode'])}`);
+    }
+    if (xhttpOpts['x-padding-placement']) {
+        extras.push(`xhttp-padding-placement=${quoteLoonValue(xhttpOpts['x-padding-placement'])}`);
+    }
+    if (xhttpOpts['x-padding-key']) {
+        extras.push(
+            `xhttp-padding-key="${String(xhttpOpts['x-padding-key']).replace(/"/g, '\\"')}"`
+        );
+    }
+    if (xhttpOpts['x-padding-header']) {
+        extras.push(`xhttp-padding-header=${quoteLoonValue(xhttpOpts['x-padding-header'])}`);
+    }
+    if (xhttpOpts['x-padding-method']) {
+        extras.push(`xhttp-padding-method=${quoteLoonValue(xhttpOpts['x-padding-method'])}`);
+    }
+}
 
 function buildProxyLine(proxy) {
     const type = String(proxy.type || '').toLowerCase();
@@ -17,6 +56,9 @@ function buildProxyLine(proxy) {
             const wsOpts = proxy['ws-opts'] || proxy.wsOpts;
             if (wsOpts?.path) extras.push(`path=${wsOpts.path}`);
             if (wsOpts?.headers?.Host) extras.push(`host=${wsOpts.headers.Host}`);
+        } else if (proxy.network === 'xhttp') {
+            extras.push('transport=xhttp');
+            appendXhttpParams(extras, proxy);
         }
         if (sni !== undefined) extras.push(`sni=${sni}`);
         if (proxy['skip-cert-verify'] === true || proxy.skipCertVerify === true)
@@ -27,7 +69,7 @@ function buildProxyLine(proxy) {
         const extras = [];
         const plugin = proxy.plugin || '';
         const opts = proxy['plugin-opts'] || proxy.pluginOpts || {};
-        if (plugin === 'obfs-local' || proxy.obfs) {
+        if ((plugin === 'obfs-local' || plugin === 'obfs') && (opts.mode || proxy.obfs)) {
             extras.push(`obfs-name=${proxy.obfs || opts.mode}`);
             const host = proxy['obfs-host'] || opts.host;
             if (host) extras.push(`obfs-host=${host}`);
@@ -54,6 +96,9 @@ function buildProxyLine(proxy) {
             const wsOpts = proxy['ws-opts'] || proxy.wsOpts;
             if (wsOpts?.path) extras.push(`path=${wsOpts.path}`);
             if (wsOpts?.headers?.Host) extras.push(`host=${wsOpts.headers.Host}`);
+        } else if (proxy.network === 'xhttp') {
+            extras.push('transport=xhttp');
+            appendXhttpParams(extras, proxy);
         }
         if (sni !== undefined) extras.push(`sni=${sni}`);
         if (proxy['skip-cert-verify'] === true || proxy.skipCertVerify === true)
@@ -75,15 +120,26 @@ function buildProxyLine(proxy) {
             if (grpcOpts?.['grpc-service-name'])
                 extras.push(`grpc-service-name=${grpcOpts['grpc-service-name']}`);
         }
+        if (proxy.network === 'xhttp') {
+            appendXhttpParams(extras, proxy);
+        }
         if (proxy.flow) extras.push(`flow=${proxy.flow}`);
-        if (proxy.tls || sni !== undefined) extras.push('over-tls=true');
+        extras.push(...getLoonVlessEncryptionParams(proxy.encryption));
         const realityOpts = proxy['reality-opts'] || proxy.realityOpts;
+        if (proxy.tls || sni !== undefined || realityOpts) extras.push('over-tls=true');
         if (realityOpts) {
             extras.push('reality=true');
             if (realityOpts['public-key']) extras.push(`public-key=${realityOpts['public-key']}`);
             if (realityOpts['short-id']) extras.push(`short-id=${realityOpts['short-id']}`);
         }
         if (sni !== undefined) extras.push(`sni=${sni}`);
+        if (proxy.alpn) {
+            const alpn = Array.isArray(proxy.alpn) ? proxy.alpn.join(',') : proxy.alpn;
+            if (alpn) extras.push(`alpn=${quoteLoonValue(alpn)}`);
+        }
+        if (proxy['client-fingerprint']) {
+            extras.push(`tls-profile=${quoteLoonValue(proxy['client-fingerprint'])}`);
+        }
         if (proxy['skip-cert-verify'] === true || proxy.skipCertVerify === true)
             extras.push('skip-cert-verify=true');
         return `${name} = vless, ${server}, ${port}, ${extras.join(', ')}`;

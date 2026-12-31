@@ -3,8 +3,9 @@ import { clashFix } from '../../../utils/format-utils.js';
 import { normalizeUnifiedTemplateModel } from '../template-model.js';
 import { DNS_PROXY_GROUP, resolveSafeDnsConfig } from '../safe-dns.js';
 import { applyMihomoChainProxy } from '../mihomo-chain-proxy.js';
-import { GEOX_URLS, pinRemoteRuleUrl } from '../builtin-rules-provider.js';
+import { GEOX_URLS, GH_PROXY_BASE, pinRemoteRuleUrl } from '../builtin-rules-provider.js';
 import { DEFAULT_SNIFFER_CONFIG } from '../sniffing-config.js';
+import { normalizeWireGuardLocalAddresses } from '../../../utils/url-to-clash.js';
 
 function mapGroupType(type) {
     const normalized = String(type || '')
@@ -76,13 +77,18 @@ const ACL4SSR_ROOT_LIST_ONLY_FILES = new Set([
 ]);
 
 function toClashRuleProviderUrl(sourceUrl) {
-    if (!/^https?:\/\//i.test(String(sourceUrl || ''))) return sourceUrl;
+    const rawSource = String(sourceUrl || '');
+    if (!/^https?:\/\//i.test(rawSource)) return sourceUrl;
+
+    const hasGhProxy = rawSource.toLowerCase().startsWith(GH_PROXY_BASE.toLowerCase());
+    const innerSource = hasGhProxy ? rawSource.slice(GH_PROXY_BASE.length) : rawSource;
 
     try {
-        const url = new URL(sourceUrl);
-        // 兼容已被 CDN 镜像重写过的地址（cdn.jsdelivr.net/gh/OWNER/REPO@REF/PATH）。
-        // 若只认 raw.githubusercontent.com，镜像后的链接会跳过 .list -> .yaml 映射，
-        // 导致规则源指向不存在的 provider 文件。
+        const url = new URL(innerSource);
+        // 兼容已被 CDN 镜像重写过的地址（cdn.jsdelivr.net/gh/OWNER/REPO@REF/PATH）
+        // 以及已被 gh-proxy.org 包装的 GitHub raw 地址。
+        // 若只认原始 raw.githubusercontent.com，镜像/加速后的链接会跳过 .list -> .yaml 映射，
+        // 导致规则源指向错误的 provider 格式（如 .list 错配 ipcidr）。
         const mirrorMatch =
             url.hostname === 'cdn.jsdelivr.net'
                 ? url.pathname.match(/^\/gh\/([^/@]+)\/([^/@]+)@([^/]+)\/(.+)$/)
@@ -132,7 +138,8 @@ function toClashRuleProviderUrl(sourceUrl) {
         if (mirrorMatch) {
             return `https://cdn.jsdelivr.net/gh/${owner}/${repo}@${mirrorMatch[3]}${newPath}`;
         }
-        return `https://raw.githubusercontent.com/${owner}/${repo}/${pathParts[2]}${newPath}`;
+        const mappedRaw = `https://raw.githubusercontent.com/${owner}/${repo}/${pathParts[2]}${newPath}`;
+        return hasGhProxy ? `${GH_PROXY_BASE}${mappedRaw}` : mappedRaw;
     } catch {
         return sourceUrl;
     }
@@ -154,28 +161,40 @@ function getRuleProviderBehavior(providerUrl) {
         if (/\.mrs$/i.test(pathname)) {
             return /\/geoip\//i.test(pathname) ? 'ipcidr' : 'domain';
         }
-        const fileName =
-            pathname
-                .split('/')
-                .pop()
-                ?.replace(/\.(yaml|yml|list|txt|conf)$/i, '') || '';
-        if (ACL4SSR_IPCIDR_PROVIDER_FILES.has(fileName.toLowerCase())) return 'ipcidr';
+        // ACL4SSR 的 IP 类规则仅在 Providers YAML 下为纯 CIDR 列表；
+        // .list / .txt 文本规则使用 `IP-CIDR,...,no-resolve` 语法，属于 classical，
+        // 若错配为 ipcidr 会导致 Mihomo 解析时报 invalid Ipcidr 并丢弃全部规则。
+        if (/\.(yaml|yml)$/i.test(pathname)) {
+            const fileName =
+                pathname
+                    .split('/')
+                    .pop()
+                    ?.replace(/\.(yaml|yml)$/i, '') || '';
+            if (ACL4SSR_IPCIDR_PROVIDER_FILES.has(fileName.toLowerCase())) return 'ipcidr';
+        }
     } catch {
         // ignore invalid provider url shapes and keep default behavior
     }
     return 'classical';
 }
 
+// Mihomo 规则行仅识别这两个附加参数，且必须位于策略之后
+const CLASH_RULE_PARAMS = new Set(['no-resolve', 'src']);
+
 function mapRule(rule, ruleProviderMap) {
     const type = String(rule.type || '').toUpperCase();
     if (!type) return null;
     if (type === 'MATCH' || type === 'FINAL') return `MATCH,${rule.policy}`;
-    if (type === 'GEOIP') return `GEOIP,${rule.value || 'CN'},${rule.policy}`;
+    const params = (rule.extras || [])
+        .map((extra) => String(extra).toLowerCase())
+        .filter((extra) => CLASH_RULE_PARAMS.has(extra));
+    const target = [rule.policy, ...params].join(',');
+    if (type === 'GEOIP') return `GEOIP,${rule.value || 'CN'},${target}`;
     if (type === 'RULE-SET') {
         const providerName = ruleProviderMap.get(rule.value);
-        return `RULE-SET,${providerName || rule.value},${rule.policy}`;
+        return `RULE-SET,${providerName || rule.value},${target}`;
     }
-    return `${type},${rule.value},${rule.policy}`;
+    return `${type},${rule.value},${target}`;
 }
 
 export function renderClashFromTemplateModel(model, options = {}) {
@@ -192,13 +211,15 @@ export function renderClashFromTemplateModel(model, options = {}) {
     const ruleProviders = {};
     const ruleProviderMap = new Map();
     let providerCounter = 0;
+    const resolveProviderUrl = (value) =>
+        pinRemoteRuleUrl(toClashRuleProviderUrl(value), { isChinaClient });
 
     normalizedModel.rules.forEach((rule) => {
         const type = String(rule.type || '').toUpperCase();
         if (type !== 'RULE-SET' || !rule.value || !/^https?:\/\//i.test(rule.value)) return;
 
         // 按请求方地理位置解析规则源下载链路（国内 gh-proxy 加速 / 国外直连）
-        const providerUrl = pinRemoteRuleUrl(toClashRuleProviderUrl(rule.value), { isChinaClient });
+        const providerUrl = resolveProviderUrl(rule.value);
         if (ruleProviderMap.has(providerUrl)) return;
 
         let nameHint = 'rs';
@@ -247,7 +268,7 @@ export function renderClashFromTemplateModel(model, options = {}) {
             mode: normalizedModel.settings?.dnsMode,
             proxyGroup: DNS_PROXY_GROUP,
         }),
-        proxies: normalizedModel.proxies,
+        proxies: normalizedModel.proxies.map(normalizeWireGuardLocalAddresses),
         'proxy-groups': normalizedModel.groups
             .filter(
                 (group) =>
@@ -272,10 +293,7 @@ export function renderClashFromTemplateModel(model, options = {}) {
                 if (String(rule.type || '').toUpperCase() !== 'RULE-SET' || !rule.value) {
                     return mapRule(rule, ruleProviderMap);
                 }
-                return mapRule(
-                    { ...rule, value: toClashRuleProviderUrl(rule.value) },
-                    ruleProviderMap
-                );
+                return mapRule({ ...rule, value: resolveProviderUrl(rule.value) }, ruleProviderMap);
             })
             .filter(Boolean),
         profile: {

@@ -99,6 +99,49 @@ MATCH,MyGroup
         expect(fetch).not.toHaveBeenCalled();
     });
 
+    it('passes singboxLegacy through the template render parameter whitelist', async () => {
+        vi.stubGlobal(
+            'fetch',
+            vi.fn(
+                async () =>
+                    new Response(
+                        `
+ruleset=节点选择,https://example.com/custom-rules.srs
+[Proxy Group]
+节点选择 = select, HK-01, DIRECT
+
+[Rule]
+GEOIP,CN,DIRECT
+MATCH,节点选择
+`,
+                        { status: 200 }
+                    )
+            )
+        );
+
+        const result = await ProcessorService.renderOutput({
+            targetFormat: 'singbox',
+            combinedNodeList: NODE_LIST,
+            subName: 'Legacy Demo',
+            config: { UpdateInterval: 86400 },
+            builtinOptions: { ruleLevel: 'std', singboxLegacy: true },
+            templateSource: { kind: 'remote', value: 'https://example.com/template.ini' },
+            managedConfigUrl: 'https://example.com/sub?singbox&sbver=legacy',
+            storageAdapter,
+        });
+        const parsed = JSON.parse(result.content);
+
+        expect(result.contentType).toBe('application/json; charset=utf-8');
+        expect(parsed.route.rule_set.length).toBeGreaterThanOrEqual(3);
+        expect(
+            parsed.route.rule_set.every(
+                (ruleSet) =>
+                    ruleSet.download_detour === '🌐 DNS 出口' &&
+                    !Object.hasOwn(ruleSet, 'http_client')
+            )
+        ).toBe(true);
+    });
+
     it('renders remote Clash YAML profile templates by injecting MiSub nodes locally', async () => {
         vi.stubGlobal(
             'fetch',
@@ -157,6 +200,45 @@ rules:
         expect(result.content).toContain('proxies:');
         expect(result.content).toContain('name: 🇭🇰 HK-01');
         expect(result.content).not.toContain('metadata:');
+    });
+
+    it('renders wireguard local addresses as string ip / ipv6 in Clash YAML profile templates', async () => {
+        vi.stubGlobal(
+            'fetch',
+            vi.fn(
+                async () =>
+                    new Response(
+                        `
+mode: rule
+proxy-groups:
+  - name: 🚀 节点选择
+    type: select
+    include-all: true
+rules:
+  - MATCH,🚀 节点选择
+`,
+                        { status: 200 }
+                    )
+            )
+        );
+
+        const result = await ProcessorService.renderOutput({
+            targetFormat: 'clash',
+            combinedNodeList:
+                'wireguard://privatekey@188.114.97.82:2408?publickey=peerpub&address=172.16.0.2%2C2606%3A4700%3A110%3A81cf%3Aafd6%3A7564%3Ae1f3%3A2827#WG-01',
+            subName: 'WG',
+            config: { UpdateInterval: 86400 },
+            builtinOptions: { ruleLevel: 'std', enableUdp: true, skipCertVerify: false },
+            templateSource: { kind: 'remote', value: 'https://example.com/profile.yaml' },
+            managedConfigUrl: 'https://example.com/sub?clash',
+            storageAdapter,
+        });
+
+        expect(result.headers['X-MiSub-Template-Mode']).toBe('clash-yaml-profile');
+        // Clash/Mihomo 的 ip / ipv6 是字符串字段；数组会让整份配置校验失败
+        const wg = yaml.load(result.content).proxies.find((proxy) => proxy.type === 'wireguard');
+        expect(wg.ip).toBe('172.16.0.2');
+        expect(wg.ipv6).toBe('2606:4700:110:81cf:afd6:7564:e1f3:2827');
     });
 
     it('materializes YAML chain declarations as node-level dialer-proxy for Meta output', async () => {

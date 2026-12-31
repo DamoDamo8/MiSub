@@ -6,6 +6,7 @@
     import { api } from '../../lib/http.js';
     import { TIMING } from '../../constants/timing.js';
     import Switch from './Switch.vue';
+    import { confirmAction } from '../../composables/useConfirm.js';
     import { useI18n } from '@/i18n/index.js';
 
     const props = defineProps({
@@ -70,20 +71,34 @@
         rootDomain.value ? lookupDomainName(rootDomain.value) : ''
     );
 
-    // 展示优先级：用户记住的名称 > 响应头自报名称 > 本次识别结果
+    // 展示优先级：用户记住的名称 > 本次识别结果 > 响应头自报名称
     const effectiveDetectedName = computed(
-        () => rememberedName.value || detectedName.value || localDetectedName.value
+        () => rememberedName.value || localDetectedName.value || detectedName.value
     );
+
+    // 单条删除必须二次确认：卡片上的删除图标在触屏（尤其平板/触屏本）上
+    // 仍可能出现误触，直接落盘不可恢复。这里复用全局 confirmAction +
+    // <ConfirmDialog>（与批量删除、分组删除同一套 Modal 基础设施）。
+    const requestDelete = async () => {
+        const name = props.misub?.name || t('subscriptions.unnamed');
+        const confirmed = await confirmAction({
+            title: t('subscriptions.deleteConfirmTitle'),
+            message: t('subscriptions.deleteConfirmBody', { name }),
+            confirmText: t('actions.delete'),
+            variant: 'danger',
+        });
+        if (confirmed) emit('delete');
+    };
 
     const handleDetect = async () => {
         if (detecting.value || !rootDomain.value) return;
+        const requestUrl = props.misub.url;
         detecting.value = true;
         try {
-            const result = await api.post('/api/detect_airport_name', { url: props.misub.url });
+            const result = await api.post('/api/detect_airport_name', { url: requestUrl });
             const name = String(result?.name || '').trim();
-            if (name) {
+            if (name && props.misub.url === requestUrl) {
                 localDetectedName.value = name;
-                emit('applyDetectedName', name);
             }
         } catch {
             /* 识别失败静默处理，不影响其他功能 */
@@ -395,7 +410,7 @@
                     <!-- Action Buttons (Visible on Hover/Touch) -->
                     <!-- 移动端收成紧凑图标组：负外边距抵掉触控留白，避免挤占徽标/标题宽度 -->
                     <div
-                        class="-mr-2 -mt-1 flex shrink-0 items-center gap-0 opacity-100 sm:mr-0 sm:gap-1 md:opacity-0 md:group-hover:opacity-100 transition-opacity duration-200"
+                        class="-mr-2 -mt-1 flex shrink-0 items-center gap-0 hover-reveal-md sm:mr-0 sm:gap-1 transition-opacity duration-200"
                     >
                         <button
                             @click.stop="emit('preview')"
@@ -471,7 +486,7 @@
                             </svg>
                         </button>
                         <button
-                            @click.stop="emit('delete')"
+                            @click.stop="requestDelete"
                             class="flex min-h-[40px] min-w-[40px] items-center justify-center rounded-full p-2 text-gray-500 transition-colors hover:bg-red-50 hover:text-red-500 dark:text-gray-400 dark:hover:bg-red-500/20 sm:min-h-[44px] sm:min-w-[44px] lg:min-h-0 lg:min-w-0"
                             :title="t('actions.delete')"
                             :aria-label="t('actions.delete')"

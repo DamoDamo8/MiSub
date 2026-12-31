@@ -39,6 +39,60 @@ function parsePort(port) {
     return Number.isFinite(num) ? num : undefined;
 }
 
+// sing-box 的传输类型只有 http / ws / grpc / quic / httpupgrade，TCP（默认）不输出 transport。
+// 写成 type: 'tcp' 或 'h2' 会让 sing-box 在启动时拒绝整份配置。
+const SINGBOX_TRANSPORT_TYPES = new Set([
+    'http',
+    'ws',
+    'grpc',
+    'quic',
+    'httpupgrade',
+    'xhttp',
+]);
+
+/**
+ * 按 Clash 的 network 字段填充 sing-box 的 transport。
+ * @returns {boolean} false 表示这种传输方式 sing-box 不支持，调用方应丢弃该节点
+ */
+function buildV2RayTransport(outbound, proxy) {
+    const network = String(proxy.network || 'tcp').toLowerCase();
+    if (!network || network === 'tcp') return true;
+    // h2 是 Clash 的叫法，sing-box 里对应 http
+    const transportType = network === 'h2' ? 'http' : network;
+    if (!SINGBOX_TRANSPORT_TYPES.has(transportType)) return false;
+
+    outbound.transport = { type: transportType };
+    const wsOpts = proxy['ws-opts'] || proxy.wsOpts;
+    if (transportType === 'ws' && wsOpts) {
+        if (wsOpts.path) outbound.transport.path = wsOpts.path;
+        if (wsOpts.headers?.Host) outbound.transport.headers = { Host: wsOpts.headers.Host };
+    }
+    const grpcOpts = proxy['grpc-opts'] || proxy.grpcOpts;
+    if (transportType === 'grpc' && grpcOpts?.['grpc-service-name']) {
+        outbound.transport.service_name = grpcOpts['grpc-service-name'];
+    }
+    const httpOpts = proxy['h2-opts'] || proxy.h2Opts || proxy['http-opts'] || proxy.httpOpts;
+    if (transportType === 'http' && httpOpts) {
+        if (httpOpts.path) outbound.transport.path = httpOpts.path;
+        if (httpOpts.host) {
+            outbound.transport.host = Array.isArray(httpOpts.host)
+                ? httpOpts.host
+                : [httpOpts.host];
+        }
+    }
+    if (transportType === 'xhttp') {
+        const xhttpOpts = proxy['xhttp-opts'] || proxy.xhttpOpts;
+        if (xhttpOpts?.path) outbound.transport.path = xhttpOpts.path;
+        if (xhttpOpts?.host) {
+            outbound.transport.host = Array.isArray(xhttpOpts.host)
+                ? xhttpOpts.host
+                : [xhttpOpts.host];
+        }
+        if (xhttpOpts?.mode) outbound.transport.mode = xhttpOpts.mode;
+    }
+    return true;
+}
+
 function buildOutbound(proxy) {
     if (!proxy || !proxy.server || !proxy.port) return null;
 
@@ -56,13 +110,21 @@ function buildOutbound(proxy) {
         outbound.server_port = port;
         outbound.method = proxy.cipher || 'aes-128-gcm';
         outbound.password = proxy.password || '';
-        if (proxy.udp) outbound.udp_over_tcp = false;
+        if (proxy.udp || proxy['udp-over-tcp'] !== undefined) {
+            outbound.udp_over_tcp = proxy['udp-over-tcp'] ?? false;
+        }
 
         // sing-box 的 Shadowsocks 出站使用 SIP003 plugin/plugin_opts；
         // `transport` 仅属于 V2Ray 传输协议，SFA 会严格拒绝它。
         const plugin = proxy.plugin || '';
         const opts = proxy['plugin-opts'] || proxy.pluginOpts || {};
-        if (plugin === 'v2ray-plugin' || opts.mode === 'websocket') {
+        if (plugin === 'obfs' || plugin === 'obfs-local') {
+            outbound.plugin = 'obfs-local';
+            const pluginOptions = [];
+            if (opts.mode) pluginOptions.push(`obfs=${opts.mode}`);
+            if (opts.host) pluginOptions.push(`obfs-host=${opts.host}`);
+            outbound.plugin_opts = pluginOptions.join(';');
+        } else if (plugin === 'v2ray-plugin' || opts.mode === 'websocket') {
             outbound.plugin = 'v2ray-plugin';
             const pluginOptions = ['mode=websocket'];
             if (opts.host) pluginOptions.push(`host=${opts.host}`);
@@ -86,49 +148,32 @@ function buildOutbound(proxy) {
                 outbound.tls.insecure = true;
             }
         }
-        outbound.transport = {
-            type: proxy.network === 'ws' ? 'ws' : 'tcp',
-        };
-        if (proxy['ws-opts']?.path || proxy.wsOpts?.path) {
-            outbound.transport.path = proxy['ws-opts']?.path || proxy.wsOpts?.path;
-        }
-        const host = proxy['ws-opts']?.headers?.Host || proxy.wsOpts?.headers?.Host;
-        if (host) outbound.transport.headers = { Host: host };
+        if (!buildV2RayTransport(outbound, proxy)) return null;
     } else if (type === 'vless') {
         outbound.type = 'vless';
         outbound.server = server;
         outbound.server_port = port;
         outbound.uuid = proxy.uuid || '';
-        if (proxy.network) {
-            outbound.transport = { type: proxy.network };
-            if (proxy.network === 'ws') {
-                const wsOpts = proxy['ws-opts'] || proxy.wsOpts;
-                if (wsOpts?.path) outbound.transport.path = wsOpts.path;
-                if (wsOpts?.headers?.Host)
-                    outbound.transport.headers = { Host: wsOpts.headers.Host };
-            } else if (proxy.network === 'grpc') {
-                const grpcOpts = proxy['grpc-opts'] || proxy.grpcOpts;
-                if (grpcOpts?.['grpc-service-name'])
-                    outbound.transport.service_name = grpcOpts['grpc-service-name'];
-            } else if (proxy.network === 'xhttp') {
-                const xhttpOpts = proxy['xhttp-opts'] || proxy.xhttpOpts;
-                if (xhttpOpts?.path) outbound.transport.path = xhttpOpts.path;
-                if (xhttpOpts?.host) outbound.transport.host = xhttpOpts.host;
-                if (xhttpOpts?.mode) outbound.transport.mode = xhttpOpts.mode;
-            }
-        }
+        if (!buildV2RayTransport(outbound, proxy)) return null;
         if (proxy.flow) outbound.flow = proxy.flow;
-        if (proxy.reality_opts || proxy['reality-opts']) {
-            const reality = proxy.reality_opts || proxy['reality-opts'];
+        const reality = proxy.reality_opts || proxy['reality-opts'];
+        // vless 的 TLS 不只来自 Reality：普通 tls 节点也必须显式 enabled，
+        // 否则 sing-box 视为未启用 TLS，节点会静默连不上。
+        if (reality || proxy.tls) {
             outbound.tls = {
                 enabled: true,
                 server_name: proxy.sni || proxy.servername || server,
-                utls: { enabled: true, fingerprint: proxy['client-fingerprint'] || 'chrome' },
-                reality: {
-                    enabled: true,
-                    public_key: reality['public-key'] || reality.public_key,
-                    short_id: reality['short-id'] || reality.short_id,
-                },
+            };
+        }
+        if (reality) {
+            outbound.tls.utls = {
+                enabled: true,
+                fingerprint: proxy['client-fingerprint'] || 'chrome',
+            };
+            outbound.tls.reality = {
+                enabled: true,
+                public_key: reality['public-key'] || reality.public_key,
+                short_id: reality['short-id'] || reality.short_id,
             };
         }
     } else if (type === 'trojan') {
@@ -192,12 +237,6 @@ function buildOutbound(proxy) {
             enabled: true,
             server_name: proxy.sni || proxy.servername || server,
         };
-    } else if (type === 'snell') {
-        outbound.type = 'snell';
-        outbound.server = server;
-        outbound.server_port = port;
-        outbound.psk = proxy.psk || proxy.password || '';
-        if (proxy.version) outbound.version = Number(proxy.version);
     } else if (type === 'wireguard') {
         outbound.type = 'wireguard';
         outbound.server = server;
@@ -360,9 +399,21 @@ export function generateBuiltinSingboxConfig(nodeList, options = {}) {
     // 提取远程 Rule Set 定义 (Sing-Box 格式)
     const ruleSetsMap = getRemoteProviderDefinitions('singbox', rawRules, options);
     const ruleSets = [
-        getSingboxDnsRuleSet(),
+        getSingboxDnsRuleSet(options),
         ...Object.values(ruleSetsMap).filter((ruleSet) => ruleSet.tag !== SINGBOX_CN_RULE_SET),
     ];
+
+    const dnsConfig = buildSingboxDnsConfig(options.customDnsOverride || '', {
+        mode: options.dnsMode,
+        proxyGroup: DNS_PROXY_GROUP,
+    });
+
+    // 国内 DNS 服务器 IP 直连（DNS 本身不再 detour 到 DIRECT，见 safe-dns.js），
+    // 保证国内域名解析走直连、不经过代理。
+    const domesticDnsIps = (dnsConfig.servers || [])
+        .filter((s) => String(s.tag || '').startsWith('dns-cn-'))
+        .map((s) => s.server)
+        .filter(Boolean);
 
     // 转换路由规则：将中间对象映射为 Sing-Box 语法
     // （首条为域名嗅探；国内域名直连由规则集内的 RULE-SET,CN_DOMAIN/DOMAIN-SUFFIX,cn
@@ -373,17 +424,15 @@ export function generateBuiltinSingboxConfig(nodeList, options = {}) {
             ip_cidr: ['127.0.0.0/8', '10.0.0.0/8', '172.16.0.0/12', '192.168.0.0/16'],
             outbound: 'DIRECT',
         },
+        ...(domesticDnsIps.length
+            ? [{ ip_cidr: domesticDnsIps.map((ip) => `${ip}/32`), outbound: 'DIRECT' }]
+            : []),
         { domain_suffix: ['localhost'], outbound: 'DIRECT' },
         ...rawRules.map((r) => {
             if (r.type === 'rule_set') return { rule_set: [r.tag], outbound: r.outbound };
             return r; // 已经是 Sing-Box 格式的普通规则
         }),
     ];
-
-    const dnsConfig = buildSingboxDnsConfig(options.customDnsOverride || '', {
-        mode: options.dnsMode,
-        proxyGroup: DNS_PROXY_GROUP,
-    });
 
     const config = {
         log: { level: 'info' },

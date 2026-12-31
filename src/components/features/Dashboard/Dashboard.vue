@@ -13,7 +13,9 @@
     import { useSubscriptionForms } from '../../../composables/useSubscriptionForms.js';
     import { useNodeForms } from '../../../composables/useNodeForms.js';
     import { useBulkImportLogic } from '../../../composables/useBulkImportLogic.js';
+    import { useAirportGroupActions } from '../../../composables/useAirportGroupActions.js';
     import { useBackupLogic } from '../../../composables/useBackupLogic.js';
+    import { confirmAction } from '../../../composables/useConfirm.js';
     import { storeToRefs } from 'pinia';
     import { useI18n } from '@/i18n/index.js';
     import { readRawPreference, writeRawPreference } from '@/utils/local-preference.js';
@@ -146,6 +148,16 @@
         batchUpdateAllSubscriptions,
         reorderSubscriptions,
     } = useSubscriptions(markDirty);
+
+    // 订阅的机场分组动作；renameGroup 已被手动节点分组占用，这里起别名
+    const {
+        renameGroup: renameAirportGroup,
+        setGroupIdentity: setAirportGroupIdentity,
+        resetIdentity: resetAirportIdentity,
+    } = useAirportGroupActions({
+        subscriptions,
+        updateSubscription,
+    });
 
     const {
         manualNodes,
@@ -330,7 +342,16 @@
         deleteSubscription(subId);
         // cleanup 已在 deleteSubscription 内部通过 removeSubscriptionFromProfiles 实现
     };
-    const handleDeleteNodeWithCleanup = (nodeId) => {
+    // 单条删除二次确认：触屏上图标按钮容易误触，删掉即落盘不可恢复。
+    // 复用全局 confirmAction + <ConfirmDialog>（与批量删除同一套弹窗）。
+    const handleDeleteNodeWithCleanup = async (nodeId) => {
+        const confirmed = await confirmAction({
+            title: t('manualNodes.deleteConfirmTitle'),
+            message: t('manualNodes.deleteConfirmBody'),
+            confirmText: t('actions.delete'),
+            variant: 'danger',
+        });
+        if (!confirmed) return;
         deleteNode(nodeId);
         // cleanup 已在 deleteNode 内部通过 removeManualNodeFromProfiles 实现
     };
@@ -523,6 +544,10 @@
                     @reorder="reorderSubscriptions"
                     @qrcode="(id) => handleQRCode(id, 'subscription')"
                     @import="showBulkImportModal = true"
+                    @rename-group="renameAirportGroup"
+                    @assign-airport-group="setAirportGroupIdentity"
+                    @split-airport-group="setAirportGroupIdentity"
+                    @reset-group="resetAirportIdentity"
                 />
 
                 <!-- Manual Node Panel -->
